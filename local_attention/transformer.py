@@ -124,6 +124,10 @@ class LocalMHA(Module):
             q = q * self.q_scale
             k = k * self.k_scale
 
+        # number of key / values visible behind the current token, excluding the token itself
+
+        effective_window_size = self.attn_fn.look_backward * self.window_size
+
         if exists(cache):
             assert seq_len == 1
 
@@ -131,20 +135,34 @@ class LocalMHA(Module):
 
             ck, cv = cache
 
-            q = q * (q.shape[-1] ** -0.5)
-
             k = torch.cat((ck, k), dim = -2)
             v = torch.cat((cv, v), dim = -2)
 
-            effective_window_size = self.attn_fn.look_backward * self.window_size
+            # trim the key / values down to what is locally visible to the current token
+            #
+            # for exact window size, that is always the last (look backward window + 1) tokens
+            #
+            # for non-exact window size, the cache holds exactly the tokens visible to the last seen token.
+            # it grows by one token at a time within a window, and is trimmed back to
+            # (look backward window + 1) whenever a window boundary is crossed
+
+            kv_len = k.shape[-2]
 
             if self.exact_windowsize:
                 kv_start_index = -(effective_window_size + 1)
             else:
-                seq_len = k.shape[-2]
-                kv_start_index = -(effective_window_size + (seq_len % self.window_size))
+                max_kv_len = effective_window_size + self.window_size
+                kv_start_index = -(effective_window_size + 1) if kv_len > max_kv_len else -kv_len
 
             k, v = tuple(t[..., kv_start_index:, :] for t in (k, v))
+
+            # the cache must store the key / values before rotary positional embedding is applied,
+            # so cached keys are not rotated a second time on the next decoding step
+
+            cache_k, cache_v = k, v
+
+            scale = default(self.attn_fn.scale, q.shape[-1] ** -0.5)
+            q = q * scale
 
             if exists(self.attn_fn.rel_pos):
                 rel_pos = self.attn_fn.rel_pos
@@ -165,8 +183,23 @@ class LocalMHA(Module):
         else:
             out = self.attn_fn(q, k, v, mask = mask, attn_bias = attn_bias)
 
+            if return_cache:
+                # only keep the key / values locally visible to the last token,
+                # so the cache never exceeds (look backward window + current window) in length
+
+                kv_len = k.shape[-2]
+
+                if self.exact_windowsize:
+                    keep = effective_window_size + 1
+                else:
+                    keep = ((kv_len - 1) % self.window_size) + effective_window_size + 1
+
+                keep = min(keep, kv_len)
+
+                cache_k, cache_v = tuple(t[..., -keep:, :] for t in (k, v))
+
         if return_cache:
-            kv = torch.stack((k, v))
+            kv = torch.stack((cache_k, cache_v))
 
         if exists(self.to_v_gate):
             gates = self.to_v_gate(x)
